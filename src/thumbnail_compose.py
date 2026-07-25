@@ -68,7 +68,9 @@ def compose_thumbnail(
     for x in range(scrim.width):
         alpha = int(140 * (1 - x / scrim.width))
         scrim_draw.line([(x, 0), (x, height)], fill=(0, 0, 0, alpha))
-    img = Image.alpha_composite(img, scrim)
+    scrim_layer = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+    scrim_layer.paste(scrim, (0, 0))
+    img = Image.alpha_composite(img, scrim_layer)
     draw = ImageDraw.Draw(img)
 
     font_size = max(48, height // 8)
