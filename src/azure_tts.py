@@ -6,9 +6,12 @@ import os
 import re
 import subprocess
 import tempfile
+import time
 import xml.sax.saxutils
 from pathlib import Path
 from typing import Any
+
+MAX_AZURE_RETRIES = 4
 
 from tts_narration import TtsChunk, voice_supports_express_as
 
@@ -141,34 +144,50 @@ def synthesize_ssml(
         "true",
     )
 
-    words: list[dict[str, Any]] = []
+    last_err: AzureTtsError | None = None
+    for attempt in range(MAX_AZURE_RETRIES):
+        words: list[dict[str, Any]] = []
 
-    def on_word_boundary(evt: speechsdk.SpeechSynthesisWordBoundaryEventArgs) -> None:
-        if evt.boundary_type != speechsdk.SpeechSynthesisBoundaryType.Word:
-            return
-        token = (evt.text or "").strip()
-        if not token:
-            return
-        start = _tick_to_seconds(evt.audio_offset)
-        words.append({"text": token, "start": round(start, 4), "end": round(start, 4)})
+        def on_word_boundary(evt: speechsdk.SpeechSynthesisWordBoundaryEventArgs) -> None:
+            if evt.boundary_type != speechsdk.SpeechSynthesisBoundaryType.Word:
+                return
+            token = (evt.text or "").strip()
+            if not token:
+                return
+            start = _tick_to_seconds(evt.audio_offset)
+            words.append({"text": token, "start": round(start, 4), "end": round(start, 4)})
 
-    synthesizer = speechsdk.SpeechSynthesizer(speech_config=speech_config, audio_config=None)
-    synthesizer.synthesis_word_boundary.connect(on_word_boundary)
+        synthesizer = speechsdk.SpeechSynthesizer(speech_config=speech_config, audio_config=None)
+        synthesizer.synthesis_word_boundary.connect(on_word_boundary)
 
-    result = synthesizer.speak_ssml_async(ssml).get()
-    if result.reason == speechsdk.ResultReason.Canceled:
-        details = result.cancellation_details
-        raise AzureTtsError(
-            f"Azure TTS canceled: {details.reason} — {details.error_details}"
-        )
-    if result.reason != speechsdk.ResultReason.SynthesizingAudioCompleted:
-        raise AzureTtsError(f"Azure TTS failed: {result.reason}")
+        result = synthesizer.speak_ssml_async(ssml).get()
+        if result.reason == speechsdk.ResultReason.Canceled:
+            details = result.cancellation_details
+            last_err = AzureTtsError(
+                f"Azure TTS canceled: {details.reason} — {details.error_details}"
+            )
+            if is_transient_error(last_err) and attempt + 1 < MAX_AZURE_RETRIES:
+                time.sleep(2.0 * (attempt + 1))
+                continue
+            raise last_err
+        if result.reason != speechsdk.ResultReason.SynthesizingAudioCompleted:
+            last_err = AzureTtsError(f"Azure TTS failed: {result.reason}")
+            if is_transient_error(last_err) and attempt + 1 < MAX_AZURE_RETRIES:
+                time.sleep(2.0 * (attempt + 1))
+                continue
+            raise last_err
 
-    audio = result.audio_data
-    if not audio:
-        raise AzureTtsError("Azure TTS returned empty audio")
+        audio = result.audio_data
+        if not audio:
+            last_err = AzureTtsError("Azure TTS returned empty audio")
+            if attempt + 1 < MAX_AZURE_RETRIES:
+                time.sleep(2.0 * (attempt + 1))
+                continue
+            raise last_err
 
-    return audio, words
+        return audio, words
+
+    raise last_err or AzureTtsError("Azure TTS failed")
 
 
 def synthesize_chunk(

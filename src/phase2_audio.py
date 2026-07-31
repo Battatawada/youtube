@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -21,7 +22,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import edge_tts
 
-from azure_tts import AzureTtsError, is_quota_or_auth_error, synthesize_chunks_to_file
+from azure_tts import (
+    AzureTtsError,
+    is_quota_or_auth_error,
+    is_transient_error,
+    synthesize_chunks_to_file,
+)
 from captions import (
     EMILY,
     ANDREW,
@@ -191,6 +197,92 @@ def _voice_pool_from_pipeline(pipeline: dict[str, Any], voices: list[str]) -> di
     return {k: resolve_voice(v) for k, v in pool.items()}
 
 
+def _script_word_tokens(text: str) -> list[str]:
+    return re.findall(r"\S+", clean_script_for_tts(text))
+
+
+def _segments_match_script(script: str, segments: list[str]) -> bool:
+    return _script_word_tokens(script) == _script_word_tokens(" ".join(segments))
+
+
+def _align_segments_to_script(script: str, scenes_meta: list[dict], segments: list[str]) -> list[str]:
+    """Ensure per-scene text matches script.txt (source of truth for narration audio)."""
+    if len(segments) != len(scenes_meta):
+        print(
+            f"script_segments count ({len(segments)}) != scenes ({len(scenes_meta)}) "
+            "— re-splitting from script.txt",
+            flush=True,
+        )
+        return [clean_script_for_tts(t) for t in split_script_for_scenes(script, len(scenes_meta))]
+    if not _segments_match_script(script, segments):
+        print(
+            "script_segments.json text does not match script.txt — re-splitting from script.txt",
+            flush=True,
+        )
+        return [clean_script_for_tts(t) for t in split_script_for_scenes(script, len(scenes_meta))]
+    return segments
+
+
+def _azure_fallback_scope(exc: Exception) -> str:
+    """'global' stops Azure for remaining scenes; 'scene' falls back edge for one scene only."""
+    if is_quota_or_auth_error(exc):
+        return "global"
+    if isinstance(exc, (AzureTtsError, OSError)):
+        return "scene"
+    return "scene"
+
+
+async def _synthesize_scene_audio(
+    text: str,
+    *,
+    scene_index: int,
+    scene_id: int,
+    voice: str,
+    rate: str,
+    part: Path,
+    use_azure: bool,
+    azure_disabled: bool,
+    voice_pool: dict[str, str],
+    pipeline: dict[str, Any],
+) -> tuple[str, list[dict[str, Any]], str, bool, str]:
+    """Synthesize one scene; return (srt, words, voice_used, azure_disabled_after, provider)."""
+    if not text.strip():
+        write_silent_mp3(part, EMPTY_SCENE_SEC)
+        return "", [], voice, azure_disabled, "silent"
+
+    if use_azure and not azure_disabled:
+        try:
+            words = synthesize_azure_scene(
+                text,
+                scene_index=scene_index,
+                voice_pool=voice_pool,
+                dest=part,
+                pipeline=pipeline,
+            )
+            voice_used = voice_pool.get("narrator", voice)
+            return "", words, voice_used, azure_disabled, "azure"
+        except (AzureTtsError, OSError) as exc:
+            scope = _azure_fallback_scope(exc)
+            transient = is_transient_error(exc)
+            detail = "transient" if transient else "error"
+            if scope == "global":
+                print(
+                    f"Azure TTS scene {scene_id:02d} failed ({detail}: {exc}) "
+                    "— falling back to edge-tts for this and remaining scenes",
+                    flush=True,
+                )
+                azure_disabled = True
+            else:
+                print(
+                    f"Azure TTS scene {scene_id:02d} failed ({detail}: {exc}) "
+                    "— edge-tts fallback for this scene (Azure continues next scene)",
+                    flush=True,
+                )
+
+    srt, words = await synthesize_edge_with_captions(text, voice, rate, part)
+    return srt, words, voice, azure_disabled, "edge"
+
+
 def _warn_azure_quota(char_estimate: int, budget: int) -> None:
     pct = 100.0 * char_estimate / budget if budget else 0
     print(
@@ -225,8 +317,7 @@ async def run_phase(
     else:
         segments = [clean_script_for_tts(t) for t in split_script_for_scenes(script, len(scenes_meta))]
 
-    if len(segments) != len(scenes_meta):
-        segments = [clean_script_for_tts(t) for t in split_script_for_scenes(script, len(scenes_meta))]
+    segments = _align_segments_to_script(script, scenes_meta, segments)
 
     provider = (pipeline.get("tts_provider") or "edge").lower()
     use_azure = provider == "azure"
@@ -263,7 +354,9 @@ async def run_phase(
     offsets: list[float] = []
     word_timings: list[dict] = []
     clock = 0.0
-    azure_failed = False
+    azure_disabled = False
+    azure_scene_count = 0
+    edge_scene_count = 0
 
     with tempfile.TemporaryDirectory() as tmp:
         tmp_path = Path(tmp)
@@ -272,30 +365,23 @@ async def run_phase(
             text = segments[i] if i < len(segments) else ""
             voice = pick_narrator_voice(i, voices, text)
             part = tmp_path / f"scene_{sid:02d}.mp3"
-            srt = ""
-            words: list[dict[str, Any]] = []
 
-            if not text.strip():
-                write_silent_mp3(part, EMPTY_SCENE_SEC)
-            elif use_azure and not azure_failed:
-                try:
-                    words = synthesize_azure_scene(
-                        text,
-                        scene_index=i,
-                        voice_pool=voice_pool,
-                        dest=part,
-                        pipeline=pipeline,
-                    )
-                except (AzureTtsError, OSError) as exc:
-                    if is_quota_or_auth_error(exc):
-                        print(f"Azure TTS failed ({exc}) — falling back to edge-tts", flush=True)
-                        azure_failed = True
-                    else:
-                        raise
-                if azure_failed:
-                    srt, words = await synthesize_edge_with_captions(text, voice, rate, part)
-            else:
-                srt, words = await synthesize_edge_with_captions(text, voice, rate, part)
+            srt, words, voice_used, azure_disabled, scene_provider = await _synthesize_scene_audio(
+                text,
+                scene_index=i,
+                scene_id=sid,
+                voice=voice,
+                rate=rate,
+                part=part,
+                use_azure=use_azure,
+                azure_disabled=azure_disabled,
+                voice_pool=voice_pool,
+                pipeline=pipeline,
+            )
+            if scene_provider == "azure":
+                azure_scene_count += 1
+            elif scene_provider == "edge":
+                edge_scene_count += 1
 
             dur = probe_duration(part)
             if text.strip() and not words:
@@ -307,14 +393,14 @@ async def run_phase(
                     "scene_id": sid,
                     "duration_sec": round(dur, 3),
                     "file": f"scene_{sid:02d}.png",
-                    "voice": voice_pool.get("narrator", voice) if use_azure and not azure_failed else voice,
-                    "tts_provider": "azure" if use_azure and not azure_failed else "edge",
+                    "voice": voice_used,
+                    "tts_provider": scene_provider,
                 }
             )
             word_timings.append(
                 {
                     "scene_id": sid,
-                    "voice": voice_pool.get("narrator", voice) if use_azure and not azure_failed else voice,
+                    "voice": voice_used,
                     "words": words,
                 }
             )
@@ -345,7 +431,8 @@ async def run_phase(
         )
         end_voice = resolve_voice(end_cfg.get("voice", voices[0]))
         end_path = output_dir / "end_card.mp3"
-        if use_azure and not azure_failed:
+        end_used_azure = False
+        if use_azure and not azure_disabled:
             try:
                 synthesize_azure_scene(
                     end_script,
@@ -355,11 +442,19 @@ async def run_phase(
                     pipeline=pipeline,
                     is_outro=True,
                 )
+                end_used_azure = True
             except (AzureTtsError, OSError) as exc:
+                scope = _azure_fallback_scope(exc)
                 print(f"Azure end-card failed ({exc}) — edge fallback", flush=True)
+                if scope == "global":
+                    azure_disabled = True
                 await synthesize_edge_with_captions(end_script, end_voice, rate, end_path)
         else:
             await synthesize_edge_with_captions(end_script, end_voice, rate, end_path)
+        if end_used_azure:
+            azure_scene_count += 1
+        else:
+            edge_scene_count += 1
         save_json(
             output_dir / "end_card.json",
             {
@@ -374,7 +469,14 @@ async def run_phase(
     meta = load_json(input_dir / "metadata.json") if (input_dir / "metadata.json").exists() else {}
     meta["total_audio_sec"] = round(sum(d["duration_sec"] for d in durations), 3)
     meta["tts_voices"] = voices
-    meta["tts_provider"] = "azure" if use_azure and not azure_failed else "edge"
+    if use_azure and azure_scene_count and edge_scene_count:
+        meta["tts_provider"] = "azure+edge"
+    elif use_azure and azure_scene_count:
+        meta["tts_provider"] = "azure"
+    else:
+        meta["tts_provider"] = "edge"
+    meta["tts_azure_scenes"] = azure_scene_count
+    meta["tts_edge_scenes"] = edge_scene_count
     target = meta.get("duration_minutes", 0) * 60
     if target:
         drift = round(meta["total_audio_sec"] - target, 1)
